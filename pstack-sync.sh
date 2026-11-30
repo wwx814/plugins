@@ -29,7 +29,44 @@ fi
 base=$(git rev-parse HEAD)
 run="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
 git diff --binary "$old" "$raw" -- pstack > dist/01-upstream.patch
-if [[ -s dist/01-upstream.patch ]] && ! git apply --3way --index dist/01-upstream.patch; then
+# Reapply the port's standard adapter paragraph only when it is the entire local delta.
+resolve_adapter_conflicts() {
+  python - <<'PY'
+from pathlib import Path
+import re
+import subprocess
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+
+note = b'In Codex, follow the [Codex adapter](../../docs/harness/codex.md) for tool names, agent roles, transcripts, and workspace paths throughout this workflow.'
+conflicts = git('diff', '--name-only', '--diff-filter=U', '-z').split(b'\0')[:-1]
+if not conflicts:
+    raise SystemExit(1)
+resolved = {}
+for entry in conflicts:
+    if not re.fullmatch(rb'pstack/skills/[a-z0-9-]+/SKILL\.md', entry):
+        raise SystemExit(1)
+    path = entry.decode('ascii')
+    stages = git('ls-files', '-u', '--', path).splitlines()
+    if len(stages) != 3 or any(not line.startswith(b'100644 ') for line in stages):
+        raise SystemExit(1)
+    base, ours, theirs = (git('show', f':{stage}:{path}') for stage in (1, 2, 3))
+    heading = re.search(rb'^# [^\n]+\n\n', base, re.M)
+    if not heading or theirs.count(heading[0]) != 1 or note in theirs:
+        raise SystemExit(1)
+    extra = note + b'\n\n\n'
+    if ours != base[:heading.end()] + extra + base[heading.end():]:
+        raise SystemExit(1)
+    resolved[path] = theirs.replace(heading[0], heading[0] + extra, 1)
+for path, data in resolved.items():
+    Path(path).write_bytes(data)
+    subprocess.run(['git', 'add', '--', path], check=True)
+PY
+}
+if [[ -s dist/01-upstream.patch ]] && ! git apply --3way --index dist/01-upstream.patch && ! resolve_adapter_conflicts; then
   title="Port conflict for pstack ${raw:0:12}"
   if [[ -z "$(gh issue list --state open --search "$title in:title" --json title --jq '.[].title' | grep -Fx "$title" || true)" ]]; then
     gh issue create --title "$title" --body "Upstream [$old...$raw](https://github.com/cursor/plugins/compare/$old...$raw) overlaps the Codex port. See the patch and conflicting paths in the [workflow run]($run). The released baseline remains $old."
